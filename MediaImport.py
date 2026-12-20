@@ -38,7 +38,7 @@ ULDAS_DEVICE = os.getenv('ULDAS_DEVICE', 'auto')
 ULDAS_CONFIDENCE = float(os.getenv('ULDAS_CONFIDENCE', '0.90'))
 ADMIN_TOKEN = os.getenv('MEDIAIMPORT_ADMIN_TOKEN')
 LIBRARIES = ('Movies', 'Films', 'TV Shows', 'Séries TV')
-IMPORT_LIBRARIES = ('Films', 'Séries TV')
+IMPORT_LIBRARIES = tuple(csv(os.getenv('IMPORT_LIBRARIES', 'Films,Séries TV')))
 app = Flask(__name__)
 jobs = queue.Queue(maxsize=1000)
 pending = set()
@@ -258,6 +258,7 @@ def worker():
     while True:
         key = jobs.get()
         messages = []
+        log.info('Worker starting job: %s', key)
         try:
             plex = PlexServer(PLEX_URL, PLEX_TOKEN, timeout=120)
             if key != '__labeling__':
@@ -289,26 +290,56 @@ def enqueue(key):
         pending.add(key)
     return 'queued', 202
 
-@app.route('/webhook/plex', methods=['POST'])
+@app.route('/webhook/plex', methods=['GET', 'POST'])
 def plex_webhook():
+    if request.method == 'GET':
+        return jsonify(status='ready', endpoint='/webhook/plex'), 200
+    log.info('Plex webhook received: content_type=%s', request.content_type)
     try:
-        data = json.loads(request.form['payload']) if 'payload' in request.form else request.get_json(silent=True)
+        if 'payload' in request.form:
+            data = json.loads(request.form['payload'])
+        elif 'payload' in request.files:
+            data = json.load(request.files['payload'].stream)
+        else:
+            data = request.get_json(silent=True)
+            if data is None:
+                data = json.loads(request.get_data())
         if not isinstance(data, dict):
             raise ValueError('Missing payload')
-        if data.get('event') != 'library.new':
-            return '', 200
-        metadata = data.get('Metadata')
+        event = data.get('event')
+        metadata = data.get('Metadata') or {}
         if not isinstance(metadata, dict):
-            raise ValueError('Missing metadata')
-        if metadata.get('librarySectionTitle') not in IMPORT_LIBRARIES:
-            return '', 200
+            raise ValueError('Invalid metadata')
+        library = metadata.get('librarySectionTitle')
+        log.info('Plex event=%r library=%r type=%r title=%r key=%r ratingKey=%r',
+                 event, library, metadata.get('type'), metadata.get('title'),
+                 metadata.get('key'), metadata.get('ratingKey'))
+        if event != 'library.new':
+            log.info('Ignoring event: %r', event)
+            return jsonify(status='ignored', reason='event'), 200
+        if not library and metadata.get('librarySectionID') is not None:
+            plex = PlexServer(PLEX_URL, PLEX_TOKEN, timeout=15)
+            library = plex.library.sectionByID(int(metadata['librarySectionID'])).title
+        if library not in IMPORT_LIBRARIES:
+            log.info('Ignoring library %r; allowed=%r', library, IMPORT_LIBRARIES)
+            return jsonify(status='ignored', reason='library'), 200
         key = metadata.get('key')
+        rating_key = str(metadata.get('ratingKey', ''))
+        if rating_key.isascii() and rating_key.isdigit():
+            key = '/library/metadata/' + rating_key
+        elif isinstance(key, str):
+            key = key.rstrip('/')
         if not isinstance(key, str) or not key.startswith('/library/metadata/') or not key.removeprefix('/library/metadata/').isdigit():
             raise ValueError('Invalid media key')
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
+        log.warning('Invalid Plex webhook: %s', exc)
         return jsonify(error='Invalid webhook payload'), 400
+    except Exception:
+        log.exception('Webhook processing failed')
+        return jsonify(error='Webhook processing failed'), 503
     status, code = enqueue(key)
-    return jsonify(status=status), code
+    log.info('Webhook job %s: %s', key, status)
+    return jsonify(status=status), 200 if code == 202 else code
 
 @app.route('/labeling', methods=['POST'])
 def manual_labeling():
@@ -328,4 +359,5 @@ processing_thread.start()
 if __name__ == '__main__':
     if not VFQ_STRINGS:
         log.warning('VFQ_STRINGS is empty; no audio tracks will be removed')
+    log.info('Listening on port %s; import libraries=%r', FLASK_PORT, IMPORT_LIBRARIES)
     app.run(host='0.0.0.0', port=FLASK_PORT, debug=False, use_reloader=False)
