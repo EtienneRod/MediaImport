@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+import os
+import json
+import logging
+import queue
+import stat
+import subprocess
+import tempfile
+import threading
+import tomllib
+from datetime import date
+from pathlib import Path
+from flask import Flask, request, jsonify
+from plexapi.server import PlexServer
+from pushover_complete import PushoverAPI
+
+logging.basicConfig(format='%(asctime)s %(levelname)-8s %(message)s', level=logging.INFO, datefmt='%Y-%m-%d %H:%M:%S')
+log = logging.getLogger('MediaImport')
+
+def csv(value):
+    return [s.strip() for s in value.split(',') if s.strip()]
+
+PLEX_URL = f"http://{os.getenv('PLEX_IP')}:{os.getenv('PLEX_PORT')}"
+PLEX_TOKEN = os.getenv('PLEX_TOKEN')
+PUSHOVER_KEY = os.getenv('PUSHOVER_KEY')
+PUSHOVER_TOKEN = os.getenv('PUSHOVER_TOKEN')
+FLASK_PORT = int(os.getenv('FLASK_PORT', '5000'))
+VFQ_STRINGS = [s.casefold() for s in csv(os.getenv('VFQ_STRINGS', ''))]
+CONFIG = os.getenv('MEDIAIMPORT_CONFIG', 'config/MediaImport.toml')
+DRY_RUN = os.getenv('DRY_RUN', 'false').lower() in ('1', 'true', 'yes')
+ADMIN_TOKEN = os.getenv('MEDIAIMPORT_ADMIN_TOKEN')
+LIBRARIES = ('Movies', 'Films', 'TV Shows', 'Séries TV')
+IMPORT_LIBRARIES = ('Films', 'Séries TV')
+app = Flask(__name__)
+jobs = queue.Queue(maxsize=1000)
+pending = set()
+lock = threading.Lock()
+
+def probe(path):
+    result = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-show_chapters', '-of', 'json', str(path)], capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)
+
+def remove_part(path):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f'Not a regular media file: {path}')
+    before = path.stat()
+    if before.st_nlink != 1:
+        raise ValueError(f'Refusing to replace hard-linked file: {path}')
+    source = probe(path)
+    streams = source['streams']
+    vfq, other = [], []
+    for stream in streams:
+        if stream.get('codec_type') != 'audio':
+            continue
+        tags = {k.casefold(): str(v) for k,v in stream.get('tags', {}).items()}
+        language = tags.get('language', '').casefold()
+        title = tags.get('title', '')
+        log.info('Audio %s: %s - %s', stream['index'], title, language)
+        if language not in ('fra', 'fre', 'fr', 'french'):
+            continue
+        if any(s in title.casefold() for s in VFQ_STRINGS):
+            vfq.append(stream['index'])
+        else:
+            other.append(stream['index'])
+    if not vfq or not other:
+        return None
+    if DRY_RUN:
+        return f'[DRY RUN] Would remove audio streams {other} from {path.name}'
+    fd, temp = tempfile.mkstemp(prefix='.mediaimport-', suffix=path.suffix, dir=path.parent)
+    os.close(fd)
+    try:
+        cmd = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror', '-y', '-i', str(path), '-map', '0']
+        for index in other:
+            cmd += ['-map', f'-0:{index}']
+        cmd += ['-map_metadata', '0', '-map_chapters', '0', '-c', 'copy', temp]
+        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        output = probe(temp)
+        expected = [(s.get('codec_type'), s.get('codec_name')) for s in streams if s['index'] not in other]
+        actual = [(s.get('codec_type'), s.get('codec_name')) for s in output['streams']]
+        if expected != actual or len(source.get('chapters', [])) != len(output.get('chapters', [])):
+            raise ValueError('Output stream or chapter validation failed')
+        if os.path.getsize(temp) == 0:
+            raise ValueError('Empty output file')
+        d1 = source.get('format', {}).get('duration')
+        d2 = output.get('format', {}).get('duration')
+        if d1 not in (None, 'N/A') and d2 not in (None, 'N/A') and abs(float(d1)-float(d2)) > 2:
+            raise ValueError('Output duration differs by more than two seconds')
+        current = path.stat()
+        if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
+            raise ValueError('Source changed during processing')
+        tstat = os.stat(temp)
+        if (tstat.st_uid, tstat.st_gid) != (before.st_uid, before.st_gid):
+            os.chown(temp, before.st_uid, before.st_gid)
+        os.chmod(temp, stat.S_IMODE(before.st_mode))
+        os.utime(temp, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with open(temp, 'rb') as f:
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+        return f'Removed {len(other)} non-VFQ French audio track(s) from {path.name}'
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+def removevff(media, messages):
+    changed = False
+    seen = set()
+    for version in media.media:
+        for part in version.parts:
+            if part.file in seen:
+                continue
+            seen.add(part.file)
+            try:
+                result = remove_part(part.file)
+                if result:
+                    messages.append(result)
+                    log.info(result)
+                    changed = True
+            except Exception as exc:
+                log.exception('RemoveVFF failed for %s', part.file)
+                messages.append(f'ERROR: RemoveVFF failed for {part.file}: {getattr(exc, "stderr", None) or exc}')
+    if changed and not DRY_RUN:
+        media.analyze()
+
+def labeling(plex, messages):
+    with open(CONFIG, 'rb') as f:
+        config = tomllib.load(f)
+    today = date.today()
+    labeled = 0
+    for kid in config['Kid']:
+        name = kid['Name']
+        ratings = csv(kid['ContentRating'])
+        birthday = kid['BDay']
+        age = today.year - birthday.year - ((today.month, today.day) < (birthday.month, birthday.day)) + kid['CommonSenseAgeOffset']
+        languages = csv(kid['AudioLanguage'])
+        excluded = csv(kid['Excluded_Labels']) + [name]
+        for library in LIBRARIES:
+            filters = {'label!': excluded}
+            if languages:
+                filters['audioLanguage__icontains|'] = languages
+            try:
+                for media in plex.library.section(library).search(filters=filters):
+                    try:
+                        eligible = media.contentRating in ratings
+                        if not eligible:
+                            csm = getattr(media, 'commonSenseMedia', None)
+                            ages = getattr(csm, 'ageRatings', None) or []
+                            rating = getattr(ages[0], 'age', None) if ages else None
+                            eligible = rating is not None and int(rating) <= age
+                        if eligible:
+                            if not DRY_RUN:
+                                media.addLabel(name, locked=False)
+                            msg = f'{"[DRY RUN] Would add" if DRY_RUN else "Added"} {name} label to {media.title} in {library}'
+                            log.info(msg)
+                            messages.append(msg)
+                            labeled += 1
+                    except Exception as exc:
+                        log.exception('Labeling failed for %s', media.title)
+                        messages.append(f'ERROR: Labeling {media.title}: {exc}')
+            except Exception as exc:
+                log.exception('Library search failed: %s', library)
+                messages.append(f'ERROR: Library {library}: {exc}')
+    log.info('Labeling completed: %s label(s)', labeled)
+
+def notify(messages):
+    if not messages or not PUSHOVER_KEY or not PUSHOVER_TOKEN:
+        return
+    # Pushover limits each message to 1024 characters.
+    body = '\n'.join(messages)
+    for offset in range(0, len(body), 1000):
+        try:
+            PushoverAPI(PUSHOVER_TOKEN).send_message(PUSHOVER_KEY, body[offset:offset+1000], title='MediaImport')
+        except Exception:
+            log.exception('Pushover notification failed')
+
+def worker():
+    while True:
+        key = jobs.get()
+        messages = []
+        try:
+            plex = PlexServer(PLEX_URL, PLEX_TOKEN, timeout=120)
+            if key != '__labeling__':
+                media = plex.fetchItem(key)
+                if media.type in ('movie', 'episode'):
+                    try:
+                        removevff(media, messages)
+                    except Exception as exc:
+                        log.exception('Media processing failed')
+                        messages.append(f'ERROR: Media processing: {exc}')
+            labeling(plex, messages)
+        except Exception as exc:
+            log.exception('Job failed: %s', key)
+            messages.append(f'ERROR: Job {key}: {exc}')
+        finally:
+            notify(messages)
+            with lock:
+                pending.discard(key)
+            jobs.task_done()
+
+def enqueue(key):
+    with lock:
+        if key in pending:
+            return 'duplicate', 200
+        try:
+            jobs.put_nowait(key)
+        except queue.Full:
+            return 'queue full', 503
+        pending.add(key)
+    return 'queued', 202
+
+@app.route('/webhook/plex', methods=['POST'])
+def plex_webhook():
+    try:
+        data = json.loads(request.form['payload']) if 'payload' in request.form else request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise ValueError('Missing payload')
+        if data.get('event') != 'library.new':
+            return '', 200
+        metadata = data.get('Metadata')
+        if not isinstance(metadata, dict):
+            raise ValueError('Missing metadata')
+        if metadata.get('librarySectionTitle') not in IMPORT_LIBRARIES:
+            return '', 200
+        key = metadata.get('key')
+        if not isinstance(key, str) or not key.startswith('/library/metadata/') or not key.removeprefix('/library/metadata/').isdigit():
+            raise ValueError('Invalid media key')
+    except (ValueError, TypeError):
+        return jsonify(error='Invalid webhook payload'), 400
+    status, code = enqueue(key)
+    return jsonify(status=status), code
+
+@app.route('/labeling', methods=['POST'])
+def manual_labeling():
+    import hmac
+    if not ADMIN_TOKEN or not hmac.compare_digest(request.headers.get('Authorization', ''), f'Bearer {ADMIN_TOKEN}'):
+        return '', 403
+    status, code = enqueue('__labeling__')
+    return jsonify(status=status), code
+
+@app.route('/health', methods=['GET'])
+def health():
+    return jsonify(status='ok' if processing_thread.is_alive() else 'error', queued=jobs.qsize(), dry_run=DRY_RUN), 200 if processing_thread.is_alive() else 503
+
+processing_thread = threading.Thread(target=worker, name='media-worker', daemon=True)
+processing_thread.start()
+
+if __name__ == '__main__':
+    if not VFQ_STRINGS:
+        log.warning('VFQ_STRINGS is empty; no audio tracks will be removed')
+    app.run(host='0.0.0.0', port=FLASK_PORT, debug=False, use_reloader=False)
