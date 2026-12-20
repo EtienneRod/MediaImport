@@ -1,4 +1,4 @@
-FROM python:3-slim
+FROM python:3.12-slim
 
 ENV TZ=America/Toronto FLASK_PORT=5000 PLEX_PORT=32400 VFQ_STRINGS="VFQ,QUÉBÉCOIS"
 
@@ -13,7 +13,7 @@ RUN groupadd -g 1000 MediaImport && useradd -u 1000 -g MediaImport -ms /bin/bash
 
 USER MediaImport
 
-RUN pip install --no-cache-dir plexapi Flask pushover-complete unidecode onnxruntime
+RUN pip install --no-cache-dir plexapi Flask pushover-complete unidecode
 RUN pip install --no-cache-dir -r /opt/ULDAS/requirements.txt
 
 HEALTHCHECK CMD nc -z localhost ${FLASK_PORT}  || exit 1
