@@ -20,7 +20,7 @@ services:
     environment:
       TZ=America/Toronto # Optional, Default to America/Toronto. Change to you Timezone
       MEDIAIMPORT_CONFIG: "config/MediaImport.toml" # 
-      MEDIAIMPORT_ADMIN_TOKEN: "YpRwBUsys1dzHDVA5U2SIYgL3Svlheu9TS51rZxoDdcFUtdkgCmkx6aQB18Vhx1M"
+      MEDIAIMPORT_ADMIN_TOKEN: "You Admin Token"
       PLEX_IP="0.0.0.0" # Required. Change to your Plex instance IP or FQDN
       PLEX_PORT=32400 # Optional. Default to 32400, Change to your Plex instance listening port
       PLEX_TOKEN="abc123" # Required. Change to your Plex toker https://support.plex.tv/articles/204059436-finding-an-authentication-token-x-plex-token
