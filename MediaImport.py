@@ -218,13 +218,15 @@ def labeling(plex, messages):
         for library in LIBRARIES:
             filters = {
                 "and": [
-                    {"or": [
-                        {"audioLanguage": language}
-                        for language in audiolanguage
-                    ]},
+                    {
+                        "or": [
+                            {"audioLanguage": language}
+                            for language in audio_language
+                        ]
+                    },
                     *[
                         {"label!": label}
-                        for label in excludedlabels
+                        for label in excluded_labels
                     ]
                 ]
             }
