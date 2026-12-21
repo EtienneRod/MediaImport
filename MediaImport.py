@@ -16,7 +16,7 @@ from flask import Flask, request, jsonify
 from plexapi.server import PlexServer
 from pushover_complete import PushoverAPI
 
-VERSION = '2.4'
+VERSION = '2.5'
 CONFIG = Path(__file__).resolve().parent / 'config' / 'MediaImport.toml'
 
 def csv(value):
@@ -43,7 +43,6 @@ FRENCH_CODES = [s.casefold() for s in csv(config['RemoveVFF']['FrenchLanguageCod
 DRY_RUN = config['General']['DryRun']
 ULDAS_ENABLED = config['ULDAS']['Enabled']
 ULDAS_COMMAND = config['ULDAS']['Command']
-ULDAS_CONFIG = config['ULDAS']['Config']
 ULDAS_MODEL = config['ULDAS']['Model']
 ULDAS_DEVICE = config['ULDAS']['Device']
 ULDAS_CONFIDENCE = config['ULDAS']['Confidence']
@@ -90,8 +89,27 @@ def detect_languages(path, messages):
     with tempfile.TemporaryDirectory(prefix='.mediaimport-uldas-', dir=path.parent) as folder:
         staged = Path(folder) / path.name
         shutil.copy2(path, staged)
+        # JSON is valid YAML; generate an isolated ULDAS config from TOML.
+        runtime_config = Path(folder) / 'uldas-runtime.yml'
+        runtime_config.write_text(json.dumps({
+            'path': [folder],
+            'whisper_model': ULDAS_MODEL,
+            'device': ULDAS_DEVICE,
+            'confidence_threshold': ULDAS_CONFIDENCE,
+            'remux_to_mkv': False,
+            'mp4_support': True,
+            'process_subtitles': False,
+            'process_external_subtitles': False,
+            'analyze_forced_subtitles': False,
+            'detect_sdh_subtitles': False,
+            'reprocess_all': False,
+            'reprocess_all_subtitles': False,
+            'dry_run': False,
+            'webhook_enabled': False,
+            'ignore_tags': [],
+        }, indent=2), encoding='utf-8')
         cmd = shlex.split(ULDAS_COMMAND) + [
-            '--config', ULDAS_CONFIG, '--once', '--directory', folder,
+            '--config', str(runtime_config), '--once', '--directory', folder,
             '--no-remux-to-mkv', '--mp4-support', '--no-tracking',
             '--no-process-subtitles', '--no-process-external-subtitles',
             '--no-analyze-forced', '--no-sdh-detection', '--skip-update-check',
