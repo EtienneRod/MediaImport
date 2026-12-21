@@ -216,7 +216,18 @@ def labeling(plex, messages):
         languages = csv(kid['AudioLanguage'])
         excluded = csv(kid['Excluded_Labels']) + [name]
         for library in LIBRARIES:
-            filters = {'label!': excluded}
+            filters = {
+                "and": [
+                    {"or": [
+                        {"audioLanguage": language}
+                        for language in audiolanguage
+                    ]},
+                    *[
+                        {"label!": label}
+                        for label in excludedlabels
+                    ]
+                ]
+            }
             if languages:
                 filters['audioLanguage__icontains|'] = languages
             try:
