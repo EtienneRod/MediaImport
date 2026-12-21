@@ -1,19 +1,61 @@
-# This is the configuration file for MediaImport
-
 title = "MediaImport configurations"
 
-[[Kid]]
-Name = "John" # Kid Name
-BDay = 2022-04-25 # Birth Date
-CommonSenseAgeOffset = 2 # Offset for CommonSenseAge, can be positive or negative
-ContentRating = "G,PG,TV-G,TV-PG,TV-Y,ca/C,ca/F,ca/G,ca/C8,ca/PG,ca/TV-PG,ca/TV-Y7" # Allowed Content Rating
-AudioLanguage = "French,french-canadian,Québécois" # Allowed Language
-Excluded_Labels = "ExcludeEnfants,ExcludeBastien" # Excluded Labels
+[Plex]
+Host = "Plex_IP"
+Port = 32400
+Token = "Plex_Token"
+Scheme = "http"
+Timeout = 120
+WebhookTimeout = 15
+
+[Pushover]
+Enabled = false
+Key = "Pushover_Key"
+Token = "Pushover_Token"
+
+[Flask]
+Host = "0.0.0.0"
+Port = 5000
+
+[General]
+DryRun = false
+LogLevel = "INFO"
+QueueSize = 1000
+
+[Webhook]
+ImportLibraries = ["Films", "Séries TV"]
+
+[RemoveVFF]
+Enabled = true
+VFQ_STRINGS = "VFQ,QUÉBÉCOIS,QUEBECOIS,CANADIEN,CANADIAN,QUÉBEC,QUEBEC,FR-CA,FR_CA"
+FrenchLanguageCodes = "fra,fre,fr,french"
+
+[ULDAS]
+Enabled = true
+Command = "python3 /opt/ULDAS/ULDAS.py"
+Model = "small"
+Device = "auto"
+Confidence = 0.90
+
+[Labeling]
+Enabled = true
+Libraries = ["Movies", "Films", "TV Shows", "Séries TV"]
+
+[Security]
+AdminToken = ""
 
 [[Kid]]
-Name = "Jane" # Kid Name
-BDay = 2019-08-30 # Birth Date
-CommonSenseAgeOffset = 2 # Offset for CommonSenseAge, can be positive or negative
-ContentRating = "G,PG,TV-G,TV-PG,TV-Y,ca/C,ca/F,ca/G,ca/C8,ca/PG,ca/TV-PG,ca/TV-Y7" # Allowed Content Rating
-AudioLanguage = "French,french-canadian,Québécois" # Allowed Language
-Excluded_Labels = "ExcludeEnfants,ExcludeCamille" # Excluded Labels
+Name = "Bastien"
+BDay = 2021-06-16
+CommonSenseAgeOffset = 2
+ContentRating = "G,PG,TV-G,TV-PG,TV-Y,ca/C,ca/F,ca/G,ca/C8,ca/PG,ca/TV-PG,ca/TV-Y7"
+AudioLanguage = "French,french-canadian,Québécois,French (Canada),fra,fre,fr"
+Excluded_Labels = "ExcludeEnfants,ExcludeBastien"
+
+[[Kid]]
+Name = "Camille"
+BDay = 2017-08-08
+CommonSenseAgeOffset = 2
+ContentRating = "G,PG,TV-G,TV-PG,TV-Y,ca/C,ca/F,ca/G,ca/C8,ca/PG,ca/TV-PG,ca/TV-Y7"
+AudioLanguage = "French,french-canadian,Québécois,French (Canada),fra,fre,fr"
+Excluded_Labels = "ExcludeEnfants,ExcludeCamille"
