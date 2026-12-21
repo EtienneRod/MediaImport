@@ -16,32 +16,43 @@ from flask import Flask, request, jsonify
 from plexapi.server import PlexServer
 from pushover_complete import PushoverAPI
 
-logging.basicConfig(format='%(asctime)s %(levelname)-8s %(message)s', level=logging.INFO, datefmt='%Y-%m-%d %H:%M:%S')
-log = logging.getLogger('MediaImport')
-VERSION = '2.3'
+VERSION = '2.4'
+CONFIG = Path(__file__).resolve().parent / 'config' / 'MediaImport.toml'
 
 def csv(value):
-    return [s.strip() for s in value.split(',') if s.strip()]
+    return [s.strip() for s in (value.split(',') if isinstance(value, str) else value) if s.strip()]
 
-PLEX_URL = f"http://{os.getenv('PLEX_IP')}:{os.getenv('PLEX_PORT')}"
-PLEX_TOKEN = os.getenv('PLEX_TOKEN')
-PUSHOVER_KEY = os.getenv('PUSHOVER_KEY')
-PUSHOVER_TOKEN = os.getenv('PUSHOVER_TOKEN')
-FLASK_PORT = int(os.getenv('FLASK_PORT', '5000'))
-VFQ_STRINGS = [s.casefold() for s in csv(os.getenv('VFQ_STRINGS', ''))]
-CONFIG = os.getenv('MEDIAIMPORT_CONFIG', 'config/MediaImport.toml')
-DRY_RUN = os.getenv('DRY_RUN', 'false').lower() in ('1', 'true', 'yes')
-ULDAS_ENABLED = os.getenv('ULDAS_ENABLED', 'true').lower() in ('1', 'true', 'yes')
-ULDAS_COMMAND = os.getenv('ULDAS_COMMAND', 'python3 /opt/ULDAS/ULDAS.py')
-ULDAS_CONFIG = os.getenv('ULDAS_CONFIG', '/opt/ULDAS/config/config.yml')
-ULDAS_MODEL = os.getenv('ULDAS_MODEL', 'small')
-ULDAS_DEVICE = os.getenv('ULDAS_DEVICE', 'auto')
-ULDAS_CONFIDENCE = float(os.getenv('ULDAS_CONFIDENCE', '0.90'))
-ADMIN_TOKEN = os.getenv('MEDIAIMPORT_ADMIN_TOKEN')
-LIBRARIES = ('Movies', 'Films', 'TV Shows', 'Séries TV')
-IMPORT_LIBRARIES = tuple(csv(os.getenv('IMPORT_LIBRARIES', 'Films,Séries TV')))
+with CONFIG.open('rb') as f:
+    config = tomllib.load(f)
+
+logging.basicConfig(format='%(asctime)s %(levelname)-8s %(message)s', level=config['General']['LogLevel'].upper(), datefmt='%Y-%m-%d %H:%M:%S')
+log = logging.getLogger('MediaImport')
+plex_config = config['Plex']
+PLEX_URL = f"{plex_config['Scheme']}://{plex_config['Host']}:{plex_config['Port']}"
+PLEX_TOKEN = plex_config['Token']
+PLEX_TIMEOUT = plex_config['Timeout']
+WEBHOOK_TIMEOUT = plex_config['WebhookTimeout']
+PUSHOVER_KEY = config['Pushover']['Key']
+PUSHOVER_TOKEN = config['Pushover']['Token']
+PUSHOVER_ENABLED = config['Pushover']['Enabled']
+FLASK_HOST = config['Flask']['Host']
+FLASK_PORT = config['Flask']['Port']
+REMOVE_VFF_ENABLED = config['RemoveVFF']['Enabled']
+VFQ_STRINGS = [s.casefold() for s in csv(config['RemoveVFF']['VFQ_STRINGS'])]
+FRENCH_CODES = [s.casefold() for s in csv(config['RemoveVFF']['FrenchLanguageCodes'])]
+DRY_RUN = config['General']['DryRun']
+ULDAS_ENABLED = config['ULDAS']['Enabled']
+ULDAS_COMMAND = config['ULDAS']['Command']
+ULDAS_CONFIG = config['ULDAS']['Config']
+ULDAS_MODEL = config['ULDAS']['Model']
+ULDAS_DEVICE = config['ULDAS']['Device']
+ULDAS_CONFIDENCE = config['ULDAS']['Confidence']
+ADMIN_TOKEN = config['Security']['AdminToken']
+LABELING_ENABLED = config['Labeling']['Enabled']
+LIBRARIES = tuple(csv(config['Labeling']['Libraries']))
+IMPORT_LIBRARIES = tuple(csv(config['Webhook']['ImportLibraries']))
 app = Flask(__name__)
-jobs = queue.Queue(maxsize=1000)
+jobs = queue.Queue(maxsize=config['General']['QueueSize'])
 pending = set()
 lock = threading.Lock()
 
@@ -137,14 +148,22 @@ def remove_part(path):
         language = tags.get('language', '').casefold()
         title = tags.get('title', '')
         log.info('Audio %s: %s - %s', stream['index'], title, language)
-        if language not in ('fra', 'fre', 'fr', 'french'):
+        if language not in FRENCH_CODES:
             continue
-        if any(s in title.casefold() for s in VFQ_STRINGS):
+        matched = next((s for s in VFQ_STRINGS if s in title.casefold()), None)
+        if matched:
+            log.info('Audio %s classified VFQ: matched %r', stream['index'], matched)
             vfq.append(stream['index'])
         else:
             other.append(stream['index'])
-    if not vfq or not other:
+    log.info('VFQ streams=%s; non-VFQ French streams=%s', vfq, other)
+    if not vfq:
+        log.info('No VFQ detected; preserving all audio tracks')
         return None
+    if not other:
+        log.info('No non-VFQ French tracks to remove')
+        return None
+    log.info('Selected audio streams for removal: %s', other)
     if DRY_RUN:
         return f'[DRY RUN] Would remove audio streams {other} from {path.name}'
     fd, temp = tempfile.mkstemp(prefix='.mediaimport-', suffix=path.suffix, dir=path.parent)
@@ -193,7 +212,7 @@ def removevff(media, messages):
             try:
                 if detect_languages(part.file, messages):
                     changed = True
-                result = remove_part(part.file)
+                result = remove_part(part.file) if REMOVE_VFF_ENABLED else None
                 if result:
                     messages.append(result)
                     log.info(result)
@@ -205,9 +224,10 @@ def removevff(media, messages):
         media.analyze()
 
 def labeling(plex, messages):
+    if not LABELING_ENABLED:
+        log.info('Labeling disabled')
+        return
     log.info('Starting Labeling')
-    with open(CONFIG, 'rb') as f:
-        config = tomllib.load(f)
     today = date.today()
     labeled = 0
     for kid in config['Kid']:
@@ -250,7 +270,7 @@ def labeling(plex, messages):
     log.info('Labeling completed: %s label(s)', labeled)
 
 def notify(messages):
-    if not messages or not PUSHOVER_KEY or not PUSHOVER_TOKEN:
+    if not PUSHOVER_ENABLED or not messages or not PUSHOVER_KEY or not PUSHOVER_TOKEN:
         return
     # Pushover limits each message to 1024 characters.
     body = '\n'.join(messages)
@@ -266,7 +286,7 @@ def worker():
         messages = []
         log.info('Worker starting job: %s', key)
         try:
-            plex = PlexServer(PLEX_URL, PLEX_TOKEN, timeout=120)
+            plex = PlexServer(PLEX_URL, PLEX_TOKEN, timeout=PLEX_TIMEOUT)
             if key != '__labeling__':
                 media = plex.fetchItem(key)
                 if media.type in ('movie', 'episode'):
@@ -324,7 +344,7 @@ def plex_webhook():
             log.info('Ignoring event: %r', event)
             return jsonify(status='ignored', reason='event'), 200
         if not library and metadata.get('librarySectionID') is not None:
-            plex = PlexServer(PLEX_URL, PLEX_TOKEN, timeout=15)
+            plex = PlexServer(PLEX_URL, PLEX_TOKEN, timeout=WEBHOOK_TIMEOUT)
             library = plex.library.sectionByID(int(metadata['librarySectionID'])).title
         if library not in IMPORT_LIBRARIES:
             log.info('Ignoring library %r; allowed=%r', library, IMPORT_LIBRARIES)
@@ -363,7 +383,9 @@ processing_thread = threading.Thread(target=worker, name='media-worker', daemon=
 processing_thread.start()
 
 if __name__ == '__main__':
+    log.info('Configuration loaded from %s; dry-run=%s; RemoveVFF=%s; ULDAS=%s; labeling=%s', CONFIG, DRY_RUN, REMOVE_VFF_ENABLED, ULDAS_ENABLED, LABELING_ENABLED)
+    log.info('VFQ detection strings: %s', VFQ_STRINGS)
     if not VFQ_STRINGS:
         log.warning('VFQ_STRINGS is empty; no audio tracks will be removed')
     log.info('MediaImport v%s listening on port %s; import libraries=%r', VERSION, FLASK_PORT, IMPORT_LIBRARIES)
-    app.run(host='0.0.0.0', port=FLASK_PORT, debug=False, use_reloader=False)
+    app.run(host=FLASK_HOST, port=FLASK_PORT, debug=False, use_reloader=False)
