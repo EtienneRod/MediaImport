@@ -1,10 +1,10 @@
 This is a python script to automatically manage labeling in Plex and remove unwanted french track when more than one french track exists in a media during 
 import in Radarr.
 
-It will also check language of Unknow language using ULDAS 
+It will also check language of unknown language using ULDAS 
 https://github.com/netplexflix/ULDAS
 
-This use Webhooks from both Plex and Radarr in order to do so.
+This use Webhooks from Plex
 
 You need to create a TOML configuration file, see the example in MediaImport.toml
 
