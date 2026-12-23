@@ -2,6 +2,8 @@
 import os
 import json
 import logging
+from logging.handlers import RotatingFileHandler
+import sys
 import queue
 import stat
 import shutil
@@ -16,7 +18,7 @@ from flask import Flask, request, jsonify
 from plexapi.server import PlexServer
 from pushover_complete import PushoverAPI
 
-VERSION = '2.5'
+VERSION = '2.5.3'
 CONFIG = Path(__file__).resolve().parent / 'config' / 'MediaImport.toml'
 
 def csv(value):
@@ -25,8 +27,28 @@ def csv(value):
 with CONFIG.open('rb') as f:
     config = tomllib.load(f)
 
-logging.basicConfig(format='%(asctime)s %(levelname)-8s %(message)s', level=config['General']['LogLevel'].upper(), datefmt='%Y-%m-%d %H:%M:%S')
+general = config['General']
+LOG_FILE = CONFIG.parent / general.get('LogFile', 'MediaImporter.log')
+handler = RotatingFileHandler(LOG_FILE, maxBytes=general.get('LogMaxBytes', 10 * 1024 * 1024), backupCount=general.get('LogBackupCount', 5), encoding='utf-8')
+logging.basicConfig(format='%(asctime)s %(levelname)-8s %(message)s', level=general['LogLevel'].upper(), datefmt='%Y-%m-%d %H:%M:%S', handlers=[handler], force=True)
 log = logging.getLogger('MediaImport')
+
+# Capture uncaught Python exceptions after logging has been initialized.
+def log_uncaught(exc_type, exc_value, traceback):
+    if issubclass(exc_type, KeyboardInterrupt):
+        return
+    log.critical('Unhandled exception', exc_info=(exc_type, exc_value, traceback))
+
+sys.excepthook = log_uncaught
+
+
+class WebhookAccessFilter(logging.Filter):
+    def filter(self, record):
+        # Accepted jobs have their own application logs. Keep HTTP errors visible.
+        message = record.getMessage()
+        return not ('"POST /webhook/plex HTTP/' in message and '" 200 ' in message)
+
+logging.getLogger('werkzeug').addFilter(WebhookAccessFilter())
 plex_config = config['Plex']
 PLEX_URL = f"{plex_config['Scheme']}://{plex_config['Host']}:{plex_config['Port']}"
 PLEX_TOKEN = plex_config['Token']
@@ -34,7 +56,9 @@ PLEX_TIMEOUT = plex_config['Timeout']
 WEBHOOK_TIMEOUT = plex_config['WebhookTimeout']
 PUSHOVER_KEY = config['Pushover']['Key']
 PUSHOVER_TOKEN = config['Pushover']['Token']
-PUSHOVER_ENABLED = config['Pushover']['Enabled']
+PUSHOVER_ENABLED = config['Pushover']['Enabled'] is True
+if type(config['Pushover']['Enabled']) is not bool:
+    log.warning('Pushover.Enabled must be a TOML boolean; notifications disabled')
 FLASK_HOST = config['Flask']['Host']
 FLASK_PORT = config['Flask']['Port']
 REMOVE_VFF_ENABLED = config['RemoveVFF']['Enabled']
@@ -116,7 +140,11 @@ def detect_languages(path, messages):
             '--model', ULDAS_MODEL, '--device', ULDAS_DEVICE,
             '--confidence-threshold', str(ULDAS_CONFIDENCE)]
         log.info('Running ULDAS for %s', path)
-        subprocess.run(cmd, check=True)
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace') as process:
+            for line in process.stdout:
+                log.info('ULDAS: %s', line.rstrip())
+            if process.wait():
+                raise subprocess.CalledProcessError(process.returncode, cmd)
         output = probe(staged)
         old, new = source['streams'], output['streams']
         if [(s.get('codec_type'), s.get('codec_name')) for s in old] != [(s.get('codec_type'), s.get('codec_name')) for s in new]:
@@ -288,13 +316,27 @@ def labeling(plex, messages):
     log.info('Labeling completed: %s label(s)', labeled)
 
 def notify(messages):
-    if not PUSHOVER_ENABLED or not messages or not PUSHOVER_KEY or not PUSHOVER_TOKEN:
+    if not messages:
+        return
+    # Re-read the notification settings before sending; fail closed.
+    try:
+        with CONFIG.open('rb') as f:
+            settings = tomllib.load(f)['Pushover']
+        if settings.get('Enabled') is not True:
+            log.info('Pushover disabled; skipping notification')
+            return
+        key, token = settings.get('Key'), settings.get('Token')
+        if not key or not token:
+            log.warning('Pushover credentials missing; skipping notification')
+            return
+    except Exception:
+        log.exception('Cannot read Pushover configuration; skipping notification')
         return
     # Pushover limits each message to 1024 characters.
     body = '\n'.join(messages)
     for offset in range(0, len(body), 1000):
         try:
-            PushoverAPI(PUSHOVER_TOKEN).send_message(PUSHOVER_KEY, body[offset:offset+1000], title='MediaImport')
+            PushoverAPI(token).send_message(key, body[offset:offset+1000], title='MediaImport')
         except Exception:
             log.exception('Pushover notification failed')
 
@@ -338,7 +380,6 @@ def enqueue(key):
 def plex_webhook():
     if request.method == 'GET':
         return jsonify(status='ready', endpoint='/webhook/plex', version=VERSION), 200
-    log.info('Plex webhook received: content_type=%s', request.content_type)
     try:
         if 'payload' in request.form:
             data = json.loads(request.form['payload'])
@@ -355,18 +396,16 @@ def plex_webhook():
         if not isinstance(metadata, dict):
             raise ValueError('Invalid metadata')
         library = metadata.get('librarySectionTitle')
-        log.info('Plex event=%r library=%r type=%r title=%r key=%r ratingKey=%r',
-                 event, library, metadata.get('type'), metadata.get('title'),
-                 metadata.get('key'), metadata.get('ratingKey'))
         if event != 'library.new':
-            log.info('Ignoring event: %r', event)
             return jsonify(status='ignored', reason='event'), 200
         if not library and metadata.get('librarySectionID') is not None:
             plex = PlexServer(PLEX_URL, PLEX_TOKEN, timeout=WEBHOOK_TIMEOUT)
             library = plex.library.sectionByID(int(metadata['librarySectionID'])).title
         if library not in IMPORT_LIBRARIES:
-            log.info('Ignoring library %r; allowed=%r', library, IMPORT_LIBRARIES)
             return jsonify(status='ignored', reason='library'), 200
+        log.info('Plex event=%r library=%r type=%r title=%r key=%r ratingKey=%r',
+                 event, library, metadata.get('type'), metadata.get('title'),
+                 metadata.get('key'), metadata.get('ratingKey'))
         key = metadata.get('key')
         rating_key = str(metadata.get('ratingKey', ''))
         if rating_key.isascii() and rating_key.isdigit():
@@ -402,8 +441,11 @@ processing_thread.start()
 
 if __name__ == '__main__':
     log.info('Configuration loaded from %s; dry-run=%s; RemoveVFF=%s; ULDAS=%s; labeling=%s', CONFIG, DRY_RUN, REMOVE_VFF_ENABLED, ULDAS_ENABLED, LABELING_ENABLED)
+    log.info('Pushover enabled at startup: %s', PUSHOVER_ENABLED)
     log.info('VFQ detection strings: %s', VFQ_STRINGS)
     if not VFQ_STRINGS:
         log.warning('VFQ_STRINGS is empty; no audio tracks will be removed')
     log.info('MediaImport v%s listening on port %s; import libraries=%r', VERSION, FLASK_PORT, IMPORT_LIBRARIES)
-    app.run(host=FLASK_HOST, port=FLASK_PORT, debug=False, use_reloader=False)
+    # Use Werkzeug directly to avoid Flask's stdout startup banner.
+    from werkzeug.serving import run_simple
+    run_simple(FLASK_HOST, FLASK_PORT, app, use_debugger=False, use_reloader=False, threaded=True)
