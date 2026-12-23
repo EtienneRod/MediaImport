@@ -21,6 +21,9 @@ Port = 5000
 DryRun = false
 LogLevel = "INFO"
 QueueSize = 1000
+LogFile = "MediaImporter.log"
+LogMaxBytes = 10485760
+LogBackupCount = 5
 
 [Webhook]
 ImportLibraries = ["Films", "Séries TV"]
